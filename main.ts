@@ -210,7 +210,13 @@ class Solver {
           this.rowBuf[x] = grid[y * W + x]!;
           if (this.rowBuf[x] === UNKNOWN) unknown++;
         }
-        if (unknown === 0) continue;
+        if (unknown === 0) {
+          // A fully assigned line can still break its clue (filled by a
+          // crossing line); skipping it would let an impossible branch live
+          // until final verification. Reject it here instead.
+          if (!sameClue(lineClue(grid, y * W, W, 1), this.rows[y]!)) return 'contradiction';
+          continue;
+        }
         if (++this.work > this.workLimit) return 'stuck';
         if (!solveLine(this.rowBuf.subarray(0, W), this.rows[y]!, this.rowOut.subarray(0, W), this.fwd, this.bwd))
           return 'contradiction';
@@ -230,7 +236,10 @@ class Solver {
           this.colBuf[y] = grid[y * W + x]!;
           if (this.colBuf[y] === UNKNOWN) unknown++;
         }
-        if (unknown === 0) continue;
+        if (unknown === 0) {
+          if (!sameClue(lineClue(grid, x, H, W), this.cols[x]!)) return 'contradiction';
+          continue;
+        }
         if (++this.work > this.workLimit) return 'stuck';
         if (!solveLine(this.colBuf.subarray(0, H), this.cols[x]!, this.colOut.subarray(0, H), this.fwd, this.bwd))
           return 'contradiction';
@@ -291,7 +300,11 @@ class Solver {
           return 'solved';
         }
         const b = this.trial(grid, cell, EMPTY);
-        if (this.work > capAt) return 'stuck';
+        if (b.status === 'solved') {
+          grid.set(b.grid);
+          return 'solved';
+        }
+        if (this.work > this.workLimit || this.work > capAt) return 'stuck';
         if (a.status === 'contradiction' && b.status === 'contradiction') return 'contradiction';
         if (a.status === 'contradiction') {
           grid.set(b.grid);
@@ -345,15 +358,31 @@ class Solver {
     return best;
   }
 
-  /** Depth-first search; probing runs at every node, capped per node. */
-  search(grid: Int8Array, depth: number): Int8Array | null {
-    const status = this.propagate(grid);
+  /**
+   * Depth-first search; probing runs at every node, capped per node.
+   * `changedCell` (>= 0) marks only that cell's row and column dirty: a
+   * child of a fixed-point parent changes exactly one cell, so a full
+   * re-propagation would re-solve ~140 lines for nothing.
+   */
+  search(grid: Int8Array, depth: number, changedCell = -1): Int8Array | null {
+    let status: Settle;
+    if (changedCell >= 0) {
+      const rd = new Uint8Array(this.H);
+      const cd = new Uint8Array(this.W);
+      rd[(changedCell / this.W) | 0] = 1;
+      cd[changedCell % this.W] = 1;
+      status = this.propagate(grid, rd, cd);
+    } else {
+      status = this.propagate(grid);
+    }
     if (status === 'solved') return grid;
     if (status === 'contradiction' || this.work > this.workLimit) return null;
     // Probe hard at the root, cheaper deeper: probing prunes the tree far
     // more than the line solves it costs, but a deep node must not eat the
-    // budget one probe at a time.
-    const cap = depth === 0 ? this.probeCap : Math.max(2000, this.probeCap >> (depth + 1));
+    // budget one probe at a time. (The shift is clamped: JS masks shift
+    // distances mod 32, so an unclamped shift at depth 31 would restore
+    // the full cap.)
+    const cap = depth === 0 ? this.probeCap : Math.max(2000, this.probeCap >> Math.min(depth + 1, 10));
     const p = this.probe(grid, cap);
     if (p === 'solved') return grid;
     if (p === 'contradiction' || this.work > this.workLimit) return null;
@@ -366,7 +395,7 @@ class Solver {
     for (const v of [FILLED, EMPTY]) {
       const g = grid.slice();
       g[cell] = v;
-      const r = this.search(g, depth + 1);
+      const r = this.search(g, depth + 1, cell);
       if (r !== null) return r;
       if (this.work > this.workLimit) return null;
     }
@@ -376,15 +405,6 @@ class Solver {
   /** Solve one puzzle; always returns a format-valid grid (solved or best effort). */
   solve(): { grid: Int8Array; solved: boolean } {
     const grid = new Int8Array(this.W * this.H);
-    const first = this.propagate(grid);
-    if (first === 'solved') return { grid, solved: true };
-    if (first !== 'stuck') return { grid: fallbackGrid(this), solved: false };
-    if (process.env.NONO_PROBE_ONLY) {
-      // Debug: propagate + one probe round only, no DFS.
-      const p = this.probe(grid, this.probeCap);
-      if (p === 'solved') return { grid, solved: true };
-      return { grid, solved: false };
-    }
     const found = this.search(grid, 0);
     if (found !== null) return { grid: found, solved: true };
     return { grid: fallbackGrid(this), solved: false };
@@ -404,6 +424,11 @@ function lineClue(grid: Int8Array, start: number, len: number, step: number): nu
   }
   if (run > 0) out.push(run);
   return out;
+}
+
+/** Whether two clue lists are identical. */
+function sameClue(a: number[], b: number[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 /** Best effort for an unsolved puzzle: the propagated grid, unknowns as empty. */
@@ -436,13 +461,7 @@ for (const id of readdirSync(I).sort()) {
   const workLimit = cells <= 800 ? 100_000 : cells <= 2_500 ? 300_000 : 60_000;
   const probeCap = cells <= 800 ? 25_000 : cells <= 2_500 ? 100_000 : 30_000;
   const solver = new Solver(puzzle, workLimit, probeCap);
-  const t0 = Date.now();
-  const { grid, solved } = solver.solve();
-  if (process.env.NONO_DEBUG) {
-    let settled = 0;
-    for (const c of grid) if (c !== UNKNOWN) settled++;
-    console.error(`${id} ${puzzle.width}x${puzzle.height} solved=${solved} work=${solver.work} settled=${settled}/${cells} time=${Date.now() - t0}ms`);
-  }
+  const { grid } = solver.solve();
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(grid, puzzle.width, puzzle.height));
 }
